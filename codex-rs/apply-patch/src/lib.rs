@@ -1277,6 +1277,58 @@ mod tests {
         assert_eq!(contents, "a\nB\nc\nd\nE\nf\ng\n");
     }
 
+    /// Regression test for the `*** End of File` fallback in `seek_sequence`
+    /// (issue #34041).
+    ///
+    /// A hunk terminated by `*** End of File` is parsed with
+    /// `is_end_of_file = true`, so `seek_sequence` first looks for the pattern
+    /// anchored at the very end of the file. Here the edited region
+    /// (`first`/`second`) is *not* the file's last line — `third` trails it — so
+    /// the anchored search misses. The documented fallback to a search from the
+    /// start must still locate the region; otherwise the whole patch would fail
+    /// with "Failed to find expected lines".
+    #[tokio::test]
+    async fn test_end_of_file_hunk_falls_back_when_region_not_at_tail() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tail.txt");
+        fs::write(&path, "first\nsecond\nthird\n").unwrap();
+
+        let patch = wrap_patch(&format!(
+            r#"*** Update File: {}
+@@
+ first
+-second
++second updated
+*** End of File"#,
+            path.display()
+        ));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        apply_patch(
+            &patch,
+            &PathUri::from_host_native_path(dir.path()).expect("absolute test path"),
+            &mut stdout,
+            &mut stderr,
+            LOCAL_FS.as_ref(),
+            /*sandbox*/ None,
+        )
+        .await
+        .unwrap();
+
+        let stdout_str = String::from_utf8(stdout).unwrap();
+        let stderr_str = String::from_utf8(stderr).unwrap();
+        let expected_out = format!(
+            "Success. Updated the following files:\nM {}\n",
+            path.display()
+        );
+        assert_eq!(stdout_str, expected_out);
+        assert_eq!(stderr_str, "");
+
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "first\nsecond updated\nthird\n");
+    }
+
     #[tokio::test]
     async fn test_pure_addition_chunk_followed_by_removal() {
         let dir = tempdir().unwrap();

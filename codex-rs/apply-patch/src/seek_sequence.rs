@@ -26,11 +26,31 @@ pub(crate) fn seek_sequence(
     if pattern.len() > lines.len() {
         return None;
     }
-    let search_start = if eof && lines.len() >= pattern.len() {
-        lines.len() - pattern.len()
-    } else {
-        start
-    };
+
+    // When `eof` is true, first try to match the pattern anchored at the very
+    // end of the file so that hunks intended to match file endings are applied
+    // there. If that anchored search does not match, fall back to a normal
+    // search from `start` (as documented above) instead of giving up — the
+    // pattern may still exist earlier in the file.
+    if eof {
+        let eof_start = lines.len() - pattern.len();
+        if let Some(idx) = search_from(lines, pattern, eof_start) {
+            return Some(idx);
+        }
+    }
+
+    search_from(lines, pattern, start)
+}
+
+/// Search for `pattern` within `lines`, considering only candidate offsets at
+/// or after `search_start`. Matches are attempted with decreasing strictness:
+/// exact match, then ignoring trailing whitespace, then ignoring leading and
+/// trailing whitespace, and finally after normalising common Unicode
+/// punctuation to its ASCII equivalents.
+///
+/// Callers must guarantee `pattern` is non-empty and `pattern.len() <=
+/// lines.len()`; `seek_sequence` handles those cases before delegating here.
+fn search_from(lines: &[String], pattern: &[String], search_start: usize) -> Option<usize> {
     // Exact match first.
     for i in search_start..=lines.len().saturating_sub(pattern.len()) {
         if lines[i..i + pattern.len()] == *pattern {
@@ -157,6 +177,59 @@ mod tests {
         // Should not panic – must return None when pattern cannot possibly fit.
         assert_eq!(
             seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ false),
+            None
+        );
+    }
+
+    #[test]
+    fn test_eof_falls_back_to_start_when_not_anchored_to_end() {
+        // The pattern exists at the start of the file but not at the end. When
+        // `eof` is true the anchored end-of-file search misses, so the
+        // documented fallback must still locate the pattern from `start`.
+        let lines = to_vec(&["alpha", "beta", "gamma", "delta"]);
+        let pattern = to_vec(&["alpha", "beta"]);
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ true),
+            Some(0)
+        );
+        // For comparison, the same lookup with `eof = false` already works.
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ false),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_eof_prefers_end_of_file_match_when_pattern_repeats() {
+        // The pattern appears both at the start and at the end of the file.
+        // With `eof` true the end-of-file occurrence must win (the fallback must
+        // not shadow the anchored match), preserving the original behaviour.
+        let lines = to_vec(&["x", "y", "x", "y"]);
+        let pattern = to_vec(&["x", "y"]);
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ true),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn test_eof_fallback_still_applies_fuzzy_matching() {
+        // The fallback path shares the same decreasing-strictness passes, so a
+        // whitespace-only difference earlier in the file should still match.
+        let lines = to_vec(&["alpha   ", "beta\t", "gamma", "delta"]);
+        let pattern = to_vec(&["alpha", "beta"]);
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_eof_returns_none_when_pattern_absent() {
+        let lines = to_vec(&["alpha", "beta", "gamma"]);
+        let pattern = to_vec(&["nope", "missing"]);
+        assert_eq!(
+            seek_sequence(&lines, &pattern, /*start*/ 0, /*eof*/ true),
             None
         );
     }
